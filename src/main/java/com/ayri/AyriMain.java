@@ -1,206 +1,298 @@
 package com.ayri;
 
-import java.io.ByteArrayOutputStream;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.WebSocket;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.util.Base64;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.DataLine;
 import javax.sound.sampled.SourceDataLine;
 import javax.sound.sampled.TargetDataLine;
-
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.WebSocket;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.Base64;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
 
 public class AyriMain {
 
+    private static final String WS_URL =
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=";
     private static final String MODEL = "models/gemini-live-1";
-    private static final String VOICE_NAME = "Kore";
-    private static final long ECHO_COOLDOWN_MS = 800;
 
-    private static final ObjectMapper mapper = new ObjectMapper();
-    private static final AtomicBoolean running = new AtomicBoolean(true);
-    private static final AtomicLong lastAudioTime = new AtomicLong(0);
-    private static final AtomicBoolean firstAudioLogged = new AtomicBoolean(false);
-    private static final CountDownLatch shutdownLatch = new CountDownLatch(1);
+    private static AyriWindow window;
     private static SourceDataLine speaker;
-    private static WebSocket ws;
+    private static volatile boolean running = true;
 
     public static void main(String[] args) throws Exception {
         String apiKey = System.getenv("GEMINI_API_KEY");
         if (apiKey == null || apiKey.isBlank()) {
-            System.out.println("Set GEMINI_API_KEY in Eclipse Run Configurations -> Environment first.");
-            return;
+            System.out.println("ERROR: GEMINI_API_KEY environment variable is missing or empty.");
+            System.exit(1);
         }
 
-        AudioFormat micFormat = new AudioFormat(16000, 16, 1, true, false);
-        AudioFormat speakerFormat = new AudioFormat(24000, 16, 1, true, false);
+        window = AyriWindow.launch();
 
+        AudioFormat speakerFormat = new AudioFormat(24000, 16, 1, true, false);
         DataLine.Info speakerInfo = new DataLine.Info(SourceDataLine.class, speakerFormat);
         speaker = (SourceDataLine) AudioSystem.getLine(speakerInfo);
         speaker.open(speakerFormat);
         speaker.start();
 
-        String url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + apiKey;
-
-        System.out.println("Connecting to Gemini Live API as AYRI...");
-
+        CountDownLatch latch = new CountDownLatch(1);
         HttpClient client = HttpClient.newHttpClient();
-        ws = client.newWebSocketBuilder()
-            .buildAsync(URI.create(url), new AyriSocketListener())
-            .join();
 
-        sendSetupMessage();
-        System.out.println("[Setup sent] AYRI is online! Start speaking (say 'shut down AYRI' or stop in Eclipse to quit).");
+        WebSocket ws = client.newWebSocketBuilder()
+                .buildAsync(URI.create(WS_URL + apiKey), new AyriSocketListener(latch))
+                .join();
 
-        Thread micThread = new Thread(() -> streamMicrophone(micFormat));
+        sendSetupMessage(ws);
+        startMicrophoneStream(ws);
+
+        latch.await();
+    }
+
+    private static void sendSetupMessage(WebSocket ws) {
+        JSONObject voiceConfig = new JSONObject()
+                .put("prebuiltVoiceConfig", new JSONObject().put("voiceName", "Kore"));
+
+        JSONObject generationConfig = new JSONObject()
+                .put("responseModalities", new JSONArray().put("AUDIO"))
+                .put("speechConfig", new JSONObject().put("voiceConfig", voiceConfig));
+
+        String now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, dd MMMM yyyy, hh:mm a"));
+        JSONObject systemInstruction = new JSONObject()
+                .put("parts", new JSONArray().put(
+                        new JSONObject().put("text",
+                                "You are AYRI, a concise and helpful Windows desktop voice assistant. "
+                                + "Current local date and time in India: " + now + ".")));
+
+        JSONObject openAppParams = new JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", new JSONObject()
+                        .put("appName", new JSONObject().put("type", "STRING").put("description", "Name of the Windows app to open")))
+                .put("required", new JSONArray().put("appName"));
+
+        JSONObject typeTextParams = new JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", new JSONObject()
+                        .put("text", new JSONObject().put("type", "STRING").put("description", "The exact text to type or paste into the active window"))
+                        .put("pressEnter", new JSONObject().put("type", "BOOLEAN").put("description", "Whether to press Enter after typing")))
+                .put("required", new JSONArray().put("text"));
+
+        JSONObject shortcutParams = new JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", new JSONObject()
+                        .put("combo", new JSONObject().put("type", "STRING").put("description", "Shortcut such as ctrl+s, ctrl+c, ctrl+v, ctrl+a, alt+f4, ctrl+t, or enter")))
+                .put("required", new JSONArray().put("combo"));
+
+        JSONObject websiteParams = new JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", new JSONObject()
+                        .put("url", new JSONObject().put("type", "STRING").put("description", "Website URL to open")))
+                .put("required", new JSONArray().put("url"));
+
+        JSONObject commandParams = new JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", new JSONObject()
+                        .put("command", new JSONObject().put("type", "STRING").put("description", "Safe Windows cmd command to run")))
+                .put("required", new JSONArray().put("command"));
+
+        JSONObject focusWindowParams = new JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", new JSONObject()
+                        .put("appName", new JSONObject().put("type", "STRING").put("description", "Name of an already-open app window to bring to the front, such as Eclipse, VS Code, Notepad, or WhatsApp")))
+                .put("required", new JSONArray().put("appName"));
+
+        JSONObject whatsappParams = new JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", new JSONObject()
+                        .put("contactName", new JSONObject().put("type", "STRING").put("description", "Name of the contact to search in WhatsApp Desktop"))
+                        .put("message", new JSONObject().put("type", "STRING").put("description", "Message text to type"))
+                        .put("sendNow", new JSONObject().put("type", "BOOLEAN").put("description", "True only if the user explicitly asks to send the message immediately, false to just type it")))
+                .put("required", new JSONArray().put("contactName").put("message"));
+
+        JSONArray declarations = new JSONArray()
+                .put(new JSONObject()
+                        .put("name", "openApp")
+                        .put("description", "Opens a local Windows application")
+                        .put("parameters", openAppParams))
+                .put(new JSONObject()
+                        .put("name", "typeText")
+                        .put("description", "Types or pastes text into whichever Windows window is currently focused (like Notepad, Eclipse, VS Code, or browser)")
+                        .put("parameters", typeTextParams))
+                .put(new JSONObject()
+                        .put("name", "pressKeyCombo")
+                        .put("description", "Presses a Windows keyboard shortcut in the active window")
+                        .put("parameters", shortcutParams))
+                .put(new JSONObject()
+                        .put("name", "openWebsite")
+                        .put("description", "Opens a website URL in the default browser")
+                        .put("parameters", websiteParams))
+                .put(new JSONObject()
+                        .put("name", "runCommand")
+                        .put("description", "Runs a Windows cmd command")
+                        .put("parameters", commandParams))
+                .put(new JSONObject()
+                        .put("name", "focusWindow")
+                        .put("description", "Brings an already-open Windows application like Eclipse or VS Code to the front so typeText can write code into it")
+                        .put("parameters", focusWindowParams))
+                .put(new JSONObject()
+                        .put("name", "sendWhatsAppMessage")
+                        .put("description", "Opens WhatsApp Desktop, searches for a contact name, and types or sends a message")
+                        .put("parameters", whatsappParams))
+                .put(new JSONObject()
+                        .put("name", "shutdownAyri")
+                        .put("description", "Closes and exits the AYRI assistant"));
+
+        JSONObject functionDeclarations = new JSONObject()
+                .put("functionDeclarations", declarations);
+
+        JSONObject setup = new JSONObject()
+                .put("model", MODEL)
+                .put("generationConfig", generationConfig)
+                .put("systemInstruction", systemInstruction)
+                .put("tools", new JSONArray().put(functionDeclarations));
+
+        String payload = new JSONObject().put("setup", setup).toString();
+        System.out.println("Sending setup message...");
+        ws.sendText(payload, true);
+    }
+
+    private static void startMicrophoneStream(WebSocket ws) {
+        Thread micThread = new Thread(() -> {
+            try {
+                AudioFormat micFormat = new AudioFormat(16000, 16, 1, true, false);
+                DataLine.Info micInfo = new DataLine.Info(TargetDataLine.class, micFormat);
+                TargetDataLine mic = (TargetDataLine) AudioSystem.getLine(micInfo);
+                mic.open(micFormat);
+                mic.start();
+                System.out.println("Microphone started.");
+
+                byte[] buffer = new byte[1024];
+                while (running) {
+                    int read = mic.read(buffer, 0, buffer.length);
+                    if (read > 0) {
+                        byte[] chunk = new byte[read];
+                        System.arraycopy(buffer, 0, chunk, 0, read);
+                        String base64Audio = Base64.getEncoder().encodeToString(chunk);
+
+                        JSONObject mediaChunk = new JSONObject()
+                                .put("mimeType", "audio/pcm;rate=16000")
+                                .put("data", base64Audio);
+
+                        JSONObject realtimeInput = new JSONObject()
+                                .put("mediaChunks", new JSONArray().put(mediaChunk));
+
+                        ws.sendText(new JSONObject().put("realtimeInput", realtimeInput).toString(), true);
+                    }
+                }
+                mic.stop();
+                mic.close();
+            } catch (Exception e) {
+                System.out.println("MIC ERROR:");
+                e.printStackTrace();
+                running = false;
+            }
+        });
         micThread.setDaemon(true);
         micThread.start();
-
-        shutdownLatch.await();
-        running.set(false);
-        if (ws != null) {
-            ws.sendClose(WebSocket.NORMAL_CLOSURE, "AYRI shutting down");
-        }
-        speaker.drain();
-        speaker.close();
-        System.out.println("AYRI session closed.");
     }
-    private static void setupSystemTray() {
-        if (!java.awt.SystemTray.isSupported()) {
+
+    private static void playAudioChunk(String base64Data) {
+        byte[] pcmBytes = Base64.getDecoder().decode(base64Data);
+        float sum = 0;
+        for (int i = 0; i < pcmBytes.length - 1; i += 2) {
+            short sample = (short) ((pcmBytes[i + 1] << 8) | (pcmBytes[i] & 0xFF));
+            sum += Math.abs(sample) / 32768.0f;
+        }
+        float level = pcmBytes.length > 1 ? sum / (pcmBytes.length / 2.0f) : 0.0f;
+
+        if (window != null) {
+            window.setSpeaking(level > 0.01f);
+            window.setAudioLevel(level * 4.0f);
+        }
+
+        speaker.write(pcmBytes, 0, pcmBytes.length);
+    }
+
+    private static void handleToolCalls(WebSocket ws, JSONObject toolCall) {
+        JSONArray functionCalls = toolCall.optJSONArray("functionCalls");
+        if (functionCalls == null) {
             return;
         }
-        try {
-            java.awt.SystemTray tray = java.awt.SystemTray.getSystemTray();
-            java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(16, 16, java.awt.image.BufferedImage.TYPE_INT_ARGB);
-            java.awt.Graphics2D g = img.createGraphics();
-            g.setColor(new java.awt.Color(0, 180, 255));
-            g.fillOval(1, 1, 14, 14);
-            g.setColor(java.awt.Color.WHITE);
-            g.setFont(new java.awt.Font("SansSerif", java.awt.Font.BOLD, 10));
-            g.drawString("A", 4, 12);
-            g.dispose();
 
-            java.awt.PopupMenu menu = new java.awt.PopupMenu();
-            java.awt.MenuItem statusItem = new java.awt.MenuItem("AYRI is Listening...");
-            statusItem.setEnabled(false);
-            java.awt.MenuItem exitItem = new java.awt.MenuItem("Quit AYRI");
-            exitItem.addActionListener(e -> shutdownLatch.countDown());
+        JSONArray responses = new JSONArray();
+        for (int i = 0; i < functionCalls.length(); i++) {
+            JSONObject call = functionCalls.getJSONObject(i);
+            String id = call.optString("id");
+            String name = call.optString("name");
+            JSONObject args = call.optJSONObject("args");
+            String result = "Done";
 
-            menu.add(statusItem);
-            menu.addSeparator();
-            menu.add(exitItem);
+            System.out.println("Tool call received: " + name);
 
-            java.awt.TrayIcon trayIcon = new java.awt.TrayIcon(img, "AYRI Assistant", menu);
-            trayIcon.setImageAutoSize(true);
-            tray.add(trayIcon);
-        } catch (Exception e) {
-            System.out.println("[Tray error]: " + e.getMessage());
-        }
-    }
-    private static void sendSetupMessage() throws Exception {
-        ObjectNode root = mapper.createObjectNode();
-        ObjectNode setup = root.putObject("setup");
-        setup.put("model", MODEL);
-
-        ObjectNode genConfig = setup.putObject("generationConfig");
-        genConfig.putArray("responseModalities").add("AUDIO");
-        genConfig.putObject("speechConfig")
-            .putObject("voiceConfig")
-            .putObject("prebuiltVoiceConfig")
-            .put("voiceName", VOICE_NAME);
-
-        setup.putObject("outputAudioTranscription");
-
-        ObjectNode sysInstruction = setup.putObject("systemInstruction");
-        sysInstruction.putArray("parts").addObject().put("text",
-            "You are AYRI, a sharp, friendly female voice-activated desktop assistant on Windows. "
-            + "Always use openApp to launch desktop apps like WhatsApp, Postman, Spotify, Calculator, or Settings. "
-            + "Only call shutdownAyri when the user explicitly says exit, goodbye, shut down, or stop AYRI. "
-            + "Keep spoken replies to 1-2 short sentences."
-        );
-
-        ArrayNode tools = setup.putArray("tools");
-        ArrayNode funcDecls = tools.addObject().putArray("functionDeclarations");
-
-        addTool(funcDecls, "openApp", "Opens a Windows desktop application by name.", "appName", "Name of the app");
-        addTool(funcDecls, "openWebsite", "Opens a website URL in the default browser.", "url", "Website URL");
-        addTool(funcDecls, "controlVolume", "Controls Windows volume: up, down, or mute.", "action", "up, down, or mute");
-        addTool(funcDecls, "getCurrentTime", "Returns current local date and time.", null, null);
-        addTool(funcDecls, "getSystemStats", "Returns CPU, RAM, and C drive free space.", null, null);
-        addTool(funcDecls, "lockPc", "Locks the Windows PC screen.", null, null);
-        addTool(funcDecls, "shutdownAyri", "Shuts down AYRI when the user explicitly says exit or shut down.", null, null);
-
-        ws.sendText(mapper.writeValueAsString(root), true).join();
-    }
-
-    private static void addTool(ArrayNode decls, String name, String desc, String paramName, String paramDesc) {
-        ObjectNode fn = decls.addObject();
-        fn.put("name", name);
-        fn.put("description", desc);
-        if (paramName != null) {
-            ObjectNode params = fn.putObject("parameters");
-            params.put("type", "OBJECT");
-            ObjectNode prop = params.putObject("properties").putObject(paramName);
-            prop.put("type", "STRING");
-            prop.put("description", paramDesc);
-            params.putArray("required").add(paramName);
-        }
-    }
-
-    private static void streamMicrophone(AudioFormat micFormat) {
-        try {
-            DataLine.Info micInfo = new DataLine.Info(TargetDataLine.class, micFormat);
-            TargetDataLine mic = (TargetDataLine) AudioSystem.getLine(micInfo);
-            mic.open(micFormat);
-            mic.start();
-            System.out.println("[Mic started] Listening on default Windows microphone...");
-
-            byte[] buffer = new byte[2048];
-            while (running.get()) {
-                int bytesRead = mic.read(buffer, 0, buffer.length);
-                if (bytesRead <= 0) {
-                    continue;
+            if ("openApp".equals(name) && args != null) {
+                String appName = args.optString("appName", "");
+                result = SystemTools.openApp(appName);
+            } else if ("typeText".equals(name) && args != null) {
+                String text = args.optString("text", "");
+                boolean pressEnter = args.optBoolean("pressEnter", false);
+                result = SystemTools.typeText(text, pressEnter);
+            } else if ("pressKeyCombo".equals(name) && args != null) {
+                String combo = args.optString("combo", "");
+                result = SystemTools.pressKeyCombo(combo);
+            } else if ("openWebsite".equals(name) && args != null) {
+                String url = args.optString("url", "");
+                result = SystemTools.openWebsite(url);
+            } else if ("runCommand".equals(name) && args != null) {
+                String command = args.optString("command", "");
+                result = SystemTools.runCommand(command);
+            } else if ("focusWindow".equals(name) && args != null) {
+                String appName = args.optString("appName", "");
+                result = SystemTools.focusWindow(appName);
+            } else if ("sendWhatsAppMessage".equals(name) && args != null) {
+                String contactName = args.optString("contactName", "");
+                String message = args.optString("message", "");
+                boolean sendNow = args.optBoolean("sendNow", false);
+                result = SystemTools.sendWhatsAppMessage(contactName, message, sendNow);
+            } else if ("shutdownAyri".equals(name)) {
+                running = false;
+                if (window != null) {
+                    window.dispose();
                 }
-                if (System.currentTimeMillis() - lastAudioTime.get() < ECHO_COOLDOWN_MS) {
-                    continue;
-                }
-
-                byte[] chunk = new byte[bytesRead];
-                System.arraycopy(buffer, 0, chunk, 0, bytesRead);
-                String base64 = Base64.getEncoder().encodeToString(chunk);
-
-                ObjectNode msg = mapper.createObjectNode();
-                ObjectNode media = msg.putObject("realtimeInput").putArray("mediaChunks").addObject();
-                media.put("mimeType", "audio/pcm;rate=16000");
-                media.put("data", base64);
-
-                ws.sendText(mapper.writeValueAsString(msg), true);
+                System.exit(0);
             }
-            mic.close();
-        } catch (Exception e) {
-            System.out.println("[Mic error]: " + e.getMessage());
+
+            JSONObject functionResponse = new JSONObject()
+                    .put("id", id)
+                    .put("name", name)
+                    .put("response", new JSONObject().put("result", result));
+            responses.put(functionResponse);
         }
+
+        JSONObject reply = new JSONObject()
+                .put("toolResponse", new JSONObject().put("functionResponses", responses));
+        ws.sendText(reply.toString(), true);
     }
 
     private static class AyriSocketListener implements WebSocket.Listener {
+
+        private final CountDownLatch latch;
         private final StringBuilder textBuffer = new StringBuilder();
-        private final ByteArrayOutputStream binaryBuffer = new ByteArrayOutputStream();
+
+        public AyriSocketListener(CountDownLatch latch) {
+            this.latch = latch;
+        }
 
         @Override
         public void onOpen(WebSocket webSocket) {
-            System.out.println("[WebSocket opened]");
+            System.out.println("WebSocket connected.");
             webSocket.request(1);
         }
 
@@ -208,9 +300,8 @@ public class AyriMain {
         public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
             textBuffer.append(data);
             if (last) {
-                String json = textBuffer.toString();
+                processMessage(webSocket, textBuffer.toString());
                 textBuffer.setLength(0);
-                handleServerMessage(json);
             }
             webSocket.request(1);
             return null;
@@ -220,11 +311,10 @@ public class AyriMain {
         public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
             byte[] bytes = new byte[data.remaining()];
             data.get(bytes);
-            binaryBuffer.write(bytes, 0, bytes.length);
+            textBuffer.append(new String(bytes, StandardCharsets.UTF_8));
             if (last) {
-                String json = binaryBuffer.toString(StandardCharsets.UTF_8);
-                binaryBuffer.reset();
-                handleServerMessage(json);
+                processMessage(webSocket, textBuffer.toString());
+                textBuffer.setLength(0);
             }
             webSocket.request(1);
             return null;
@@ -232,103 +322,63 @@ public class AyriMain {
 
         @Override
         public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-            System.out.println("[WebSocket closed] Status: " + statusCode + " | Reason: " + reason);
-            shutdownLatch.countDown();
+            System.out.println("CLOSED: " + statusCode + " - " + reason);
+            running = false;
+            latch.countDown();
             return null;
         }
 
         @Override
         public void onError(WebSocket webSocket, Throwable error) {
-            System.out.println("[WebSocket error]: " + error.getMessage());
-            shutdownLatch.countDown();
+            System.out.println("WEBSOCKET ERROR:");
+            error.printStackTrace();
+            running = false;
+            latch.countDown();
         }
 
-        private void handleServerMessage(String json) {
+        private void processMessage(WebSocket webSocket, String jsonText) {
             try {
-                JsonNode root = mapper.readTree(json);
+                JSONObject root = new JSONObject(jsonText);
 
                 if (root.has("setupComplete")) {
-                    System.out.println("[Server]: Setup complete! Ready for your voice.");
+                    System.out.println("Setup complete. Ready for voice.");
                 }
 
                 if (root.has("toolCall")) {
-                    ArrayNode calls = (ArrayNode) root.get("toolCall").get("functionCalls");
-                    ObjectNode reply = mapper.createObjectNode();
-                    ArrayNode responses = reply.putObject("toolResponse").putArray("functionResponses");
-
-                    for (JsonNode call : calls) {
-                        String id = call.path("id").asText();
-                        String name = call.path("name").asText();
-                        JsonNode args = call.path("args");
-                        System.out.println("[Tool call]: " + name + " " + args);
-
-                        String result = executeTool(name, args);
-                        System.out.println("[Tool result]: " + result);
-
-                        ObjectNode resp = responses.addObject();
-                        resp.put("id", id);
-                        resp.put("name", name);
-                        resp.putObject("response").put("result", result);
-                    }
-                    ws.sendText(mapper.writeValueAsString(reply), true);
+                    handleToolCalls(webSocket, root.getJSONObject("toolCall"));
                 }
 
-                JsonNode serverContent = root.path("serverContent");
-                if (!serverContent.isMissingNode()) {
-                    String transcript = serverContent.path("outputTranscription").path("text").asText("");
-                    if (!transcript.isEmpty()) {
-                        System.out.print(transcript);
-                    }
-
-                    JsonNode parts = serverContent.path("modelTurn").path("parts");
-                    if (parts.isArray()) {
-                        for (JsonNode part : parts) {
-                            String audioB64 = part.path("inlineData").path("data").asText("");
-                            if (!audioB64.isEmpty()) {
-                                if (firstAudioLogged.compareAndSet(false, true)) {
-                                    System.out.println("[Audio streaming from AYRI...]");
+                JSONObject serverContent = root.optJSONObject("serverContent");
+                if (serverContent != null) {
+                    JSONObject modelTurn = serverContent.optJSONObject("modelTurn");
+                    if (modelTurn != null) {
+                        JSONArray parts = modelTurn.optJSONArray("parts");
+                        if (parts != null) {
+                            for (int i = 0; i < parts.length(); i++) {
+                                JSONObject part = parts.getJSONObject(i);
+                                JSONObject inlineData = part.optJSONObject("inlineData");
+                                if (inlineData != null && inlineData.has("data")) {
+                                    playAudioChunk(inlineData.getString("data"));
                                 }
-                                byte[] audioBytes = Base64.getDecoder().decode(audioB64);
-                                lastAudioTime.set(System.currentTimeMillis());
-                                speaker.write(audioBytes, 0, audioBytes.length);
-                                lastAudioTime.set(System.currentTimeMillis());
                             }
                         }
                     }
 
-                    if (serverContent.path("turnComplete").asBoolean(false)) {
-                        System.out.println();
+                    if (serverContent.optBoolean("turnComplete", false)) {
+                        if (window != null) {
+                            window.setSpeaking(false);
+                            window.setAudioLevel(0.0f);
+                        }
                     }
                 }
             } catch (Exception e) {
-                System.out.println("[Parse error]: " + e.getMessage());
+                System.out.println("MESSAGE ERROR:");
+                e.printStackTrace();
+                if (window != null) {
+                    window.setSpeaking(false);
+                    window.setAudioLevel(0.0f);
+                }
             }
-        }
-
-        private String executeTool(String name, JsonNode args) {
-            if (name.equals("openApp")) {
-                return SystemTools.openApp(args.path("appName").asText(""));
-            }
-            if (name.equals("openWebsite")) {
-                return SystemTools.openWebsite(args.path("url").asText(""));
-            }
-            if (name.equals("controlVolume")) {
-                return SystemTools.controlVolume(args.path("action").asText(""));
-            }
-            if (name.equals("getCurrentTime")) {
-                return SystemTools.getCurrentTime();
-            }
-            if (name.equals("getSystemStats")) {
-                return SystemTools.getSystemStats();
-            }
-            if (name.equals("lockPc")) {
-                return SystemTools.lockPc();
-            }
-            if (name.equals("shutdownAyri")) {
-                shutdownLatch.countDown();
-                return "Shutting down now. Goodbye.";
-            }
-            return "Unknown tool: " + name;
         }
     }
 }
