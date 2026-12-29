@@ -10,8 +10,16 @@ public class SystemTools {
 
     public static String openApp(String appName) {
         String name = appName == null ? "" : appName.toLowerCase().trim();
-        String target;
+        if (name.isBlank()) {
+            return "Error: appName is empty.";
+        }
 
+        String coreResponse = AyriCoreClient.openApp(name);
+        if (!coreResponse.contains("\"error\"")) {
+            return coreResponse;
+        }
+
+        String target;
         if (name.contains("brave")) {
             target = "brave";
         } else if (name.contains("chrome")) {
@@ -36,15 +44,60 @@ public class SystemTools {
 
         try {
             new ProcessBuilder("cmd", "/c", "start", "", target).start();
-            return "Opened " + target;
+            return "Opened " + target + " (local fallback)";
         } catch (Exception e) {
             return "Failed to open " + appName;
         }
     }
 
+    public static String runCommand(String command) {
+        String coreResponse = AyriCoreClient.runCommand(command);
+        if (!coreResponse.contains("ayri-core unreachable")) {
+            return coreResponse;
+        }
+
+        try {
+            new ProcessBuilder("cmd", "/c", command).start();
+            return "Executed command locally: " + command;
+        } catch (Exception e) {
+            return "Failed to run command: " + e.getMessage();
+        }
+    }
+
+    public static String captureScreen() {
+        try {
+            java.awt.Rectangle screenRect = new java.awt.Rectangle(java.awt.Toolkit.getDefaultToolkit().getScreenSize());
+            java.awt.image.BufferedImage screenImage = new java.awt.Robot().createScreenCapture(screenRect);
+
+            String userHome = System.getProperty("user.home");
+            java.nio.file.Path desktop = java.nio.file.Paths.get(userHome, "OneDrive", "Desktop");
+            if (!java.nio.file.Files.exists(desktop)) {
+                desktop = java.nio.file.Paths.get(userHome, "Desktop");
+            }
+            java.nio.file.Path outFile = desktop.resolve("ayri_screenshot_" + System.currentTimeMillis() + ".png");
+            javax.imageio.ImageIO.write(screenImage, "png", outFile.toFile());
+
+            return "Screenshot saved to " + outFile.toAbsolutePath();
+        } catch (Exception e) {
+            return "Failed to capture screenshot: " + e.getMessage();
+        }
+    }
+
+    public static String saveMemory(String category, String content) {
+        return AyriCoreClient.saveMemory(category, content);
+    }
+
+    public static String getMemories() {
+        return AyriCoreClient.getMemories();
+    }
+
+    public static String searchFiles(String directory, String query) {
+        return AyriCoreClient.searchFiles(directory, query);
+    }
+
     public static String typeText(String text, boolean pressEnter) {
         try {
-            Thread.sleep(600);
+            Thread.sleep(1000);
             Robot robot = new Robot();
             robot.setAutoDelay(40);
             pasteText(robot, text);
@@ -58,6 +111,19 @@ public class SystemTools {
         } catch (Exception e) {
             return "Failed to type text: " + e.getMessage();
         }
+    }
+    public static String closeApp(String appName) {
+        String name = appName == null ? "" : appName.toLowerCase().trim();
+        String processName;
+        if (name.contains("whatsapp")) processName = "WhatsApp.exe";
+        else if (name.contains("notepad")) processName = "notepad.exe";
+        else if (name.contains("brave")) processName = "brave.exe";
+        else if (name.contains("chrome")) processName = "chrome.exe";
+        else if (name.contains("calc")) processName = "CalculatorApp.exe";
+        else if (name.contains("vs code") || name.contains("vscode") || name.contains("code")) processName = "Code.exe";
+        else processName = name.endsWith(".exe") ? name : name + ".exe";
+
+        return runCommand("Stop-Process -Name '" + processName.replace(".exe", "") + "' -Force -ErrorAction SilentlyContinue");
     }
 
     public static String pressKeyCombo(String combo) {
@@ -100,15 +166,6 @@ public class SystemTools {
             return "Opened website: " + target;
         } catch (Exception e) {
             return "Failed to open website: " + url;
-        }
-    }
-
-    public static String runCommand(String command) {
-        try {
-            new ProcessBuilder("cmd", "/c", command).start();
-            return "Executed command: " + command;
-        } catch (Exception e) {
-            return "Failed to run command: " + e.getMessage();
         }
     }
 
