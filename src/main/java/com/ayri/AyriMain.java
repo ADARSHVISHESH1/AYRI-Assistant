@@ -13,7 +13,8 @@ import java.net.http.HttpClient;
 import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.concurrent.CompletionStage;
@@ -57,6 +58,11 @@ public class AyriMain {
         latch.await();
     }
 
+    private static String getFormattedISTTime() {
+        return ZonedDateTime.now(ZoneId.of("Asia/Kolkata"))
+                .format(DateTimeFormatter.ofPattern("EEEE, dd MMMM yyyy, hh:mm a z"));
+    }
+
     private static void sendSetupMessage(WebSocket ws) {
         JSONObject voiceConfig = new JSONObject()
                 .put("prebuiltVoiceConfig", new JSONObject().put("voiceName", "Kore"));
@@ -65,17 +71,25 @@ public class AyriMain {
                 .put("responseModalities", new JSONArray().put("AUDIO"))
                 .put("speechConfig", new JSONObject().put("voiceConfig", voiceConfig));
 
-        String now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, dd MMMM yyyy, hh:mm a"));
         JSONObject systemInstruction = new JSONObject()
                 .put("parts", new JSONArray().put(
                         new JSONObject().put("text",
                                 "You are AYRI, a concise and helpful Windows desktop voice assistant. "
-                                + "Current local date and time in India: " + now + ".")));
+                                + "Always report time in IST (Asia/Kolkata). Current local date and time: "
+                                + getFormattedISTTime() + ". Always call getCurrentTime when asked for the current time or date. "
+                                + "Before calling typeText into an app you just opened or switched to, call focusWindow first. "
+                                + "Use closeApp when asked to close any Windows application.")));
 
         JSONObject openAppParams = new JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", new JSONObject()
                         .put("appName", new JSONObject().put("type", "STRING").put("description", "Name of the Windows app to open")))
+                .put("required", new JSONArray().put("appName"));
+
+        JSONObject closeAppParams = new JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", new JSONObject()
+                        .put("appName", new JSONObject().put("type", "STRING").put("description", "Name of the Windows app to close, such as WhatsApp, Notepad, Brave, Chrome, or VS Code")))
                 .put("required", new JSONArray().put("appName"));
 
         JSONObject typeTextParams = new JSONObject()
@@ -100,7 +114,7 @@ public class AyriMain {
         JSONObject commandParams = new JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", new JSONObject()
-                        .put("command", new JSONObject().put("type", "STRING").put("description", "Safe Windows cmd command to run")))
+                        .put("command", new JSONObject().put("type", "STRING").put("description", "Safe Windows cmd or PowerShell command to run")))
                 .put("required", new JSONArray().put("command"));
 
         JSONObject focusWindowParams = new JSONObject()
@@ -117,11 +131,32 @@ public class AyriMain {
                         .put("sendNow", new JSONObject().put("type", "BOOLEAN").put("description", "True only if the user explicitly asks to send the message immediately, false to just type it")))
                 .put("required", new JSONArray().put("contactName").put("message"));
 
+        JSONObject saveMemoryParams = new JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", new JSONObject()
+                        .put("category", new JSONObject().put("type", "STRING").put("description", "Category such as task, note, preference, or reminder"))
+                        .put("content", new JSONObject().put("type", "STRING").put("description", "The information to remember in PostgreSQL")))
+                .put("required", new JSONArray().put("category").put("content"));
+
+        JSONObject searchFilesParams = new JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", new JSONObject()
+                        .put("directory", new JSONObject().put("type", "STRING").put("description", "Folder path to search in"))
+                        .put("query", new JSONObject().put("type", "STRING").put("description", "File name or keyword to search for")))
+                .put("required", new JSONArray().put("directory").put("query"));
+
         JSONArray declarations = new JSONArray()
+                .put(new JSONObject()
+                        .put("name", "getCurrentTime")
+                        .put("description", "Returns the exact current local date and time in IST (Asia/Kolkata)"))
                 .put(new JSONObject()
                         .put("name", "openApp")
                         .put("description", "Opens a local Windows application")
                         .put("parameters", openAppParams))
+                .put(new JSONObject()
+                        .put("name", "closeApp")
+                        .put("description", "Closes a running Windows application")
+                        .put("parameters", closeAppParams))
                 .put(new JSONObject()
                         .put("name", "typeText")
                         .put("description", "Types or pastes text into whichever Windows window is currently focused (like Notepad, Eclipse, VS Code, or browser)")
@@ -136,16 +171,30 @@ public class AyriMain {
                         .put("parameters", websiteParams))
                 .put(new JSONObject()
                         .put("name", "runCommand")
-                        .put("description", "Runs a Windows cmd command")
+                        .put("description", "Runs a Windows cmd or PowerShell command")
                         .put("parameters", commandParams))
                 .put(new JSONObject()
                         .put("name", "focusWindow")
-                        .put("description", "Brings an already-open Windows application like Eclipse or VS Code to the front so typeText can write code into it")
+                        .put("description", "Brings an already-open Windows application like Eclipse, VS Code, Notepad, or WhatsApp to the front so typeText can write into it")
                         .put("parameters", focusWindowParams))
                 .put(new JSONObject()
                         .put("name", "sendWhatsAppMessage")
                         .put("description", "Opens WhatsApp Desktop, searches for a contact name, and types or sends a message")
                         .put("parameters", whatsappParams))
+                .put(new JSONObject()
+                        .put("name", "saveMemory")
+                        .put("description", "Saves a note, task, or preference to persistent PostgreSQL memory")
+                        .put("parameters", saveMemoryParams))
+                .put(new JSONObject()
+                        .put("name", "getMemories")
+                        .put("description", "Retrieves all saved memories from PostgreSQL"))
+                .put(new JSONObject()
+                        .put("name", "searchFiles")
+                        .put("description", "Searches for files in a Windows directory matching a query")
+                        .put("parameters", searchFilesParams))
+                .put(new JSONObject()
+                        .put("name", "captureScreen")
+                        .put("description", "Silently captures and saves a full-screen PNG screenshot to the Desktop. Always use this tool for screenshots instead of pressKeyCombo or Snipping Tool."))
                 .put(new JSONObject()
                         .put("name", "shutdownAyri")
                         .put("description", "Closes and exits the AYRI assistant"));
@@ -177,7 +226,7 @@ public class AyriMain {
                 byte[] buffer = new byte[1024];
                 while (running) {
                     int read = mic.read(buffer, 0, buffer.length);
-                    if (read > 0) {
+                    if (read > 0 && AudioGate.shouldSendMicAudio())  {
                         byte[] chunk = new byte[read];
                         System.arraycopy(buffer, 0, chunk, 0, read);
                         String base64Audio = Base64.getEncoder().encodeToString(chunk);
@@ -218,7 +267,12 @@ public class AyriMain {
             window.setAudioLevel(level * 4.0f);
         }
 
-        speaker.write(pcmBytes, 0, pcmBytes.length);
+        AudioGate.onSpeakingStart();
+        try {
+            speaker.write(pcmBytes, 0, pcmBytes.length);
+        } finally {
+            AudioGate.onSpeakingEnd();
+        }
     }
 
     private static void handleToolCalls(WebSocket ws, JSONObject toolCall) {
@@ -237,7 +291,9 @@ public class AyriMain {
 
             System.out.println("Tool call received: " + name);
 
-            if ("openApp".equals(name) && args != null) {
+            if ("getCurrentTime".equals(name)) {
+                result = getFormattedISTTime();
+            } else if ("openApp".equals(name) && args != null) {
                 String appName = args.optString("appName", "");
                 result = SystemTools.openApp(appName);
             } else if ("typeText".equals(name) && args != null) {
@@ -261,7 +317,23 @@ public class AyriMain {
                 String message = args.optString("message", "");
                 boolean sendNow = args.optBoolean("sendNow", false);
                 result = SystemTools.sendWhatsAppMessage(contactName, message, sendNow);
-            } else if ("shutdownAyri".equals(name)) {
+            } else if ("closeApp".equals(name) && args != null) {
+                String appName = args.optString("appName", "");
+                result = SystemTools.closeApp(appName);
+            } else if ("saveMemory".equals(name) && args != null) {
+                String category = args.optString("category", "note");
+                String content = args.optString("content", "");
+                result = SystemTools.saveMemory(category, content);
+            } else if ("getMemories".equals(name)) {
+                result = SystemTools.getMemories();
+            } else if ("searchFiles".equals(name) && args != null) {
+                String directory = args.optString("directory", "");
+                String query = args.optString("query", "");
+                result = SystemTools.searchFiles(directory, query);
+            } else if ("captureScreen".equals(name)) {
+                result = SystemTools.captureScreen();
+            }
+            else if ("shutdownAyri".equals(name)) {
                 running = false;
                 if (window != null) {
                     window.dispose();
